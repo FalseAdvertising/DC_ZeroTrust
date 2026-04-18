@@ -1,0 +1,193 @@
+version: "3.9"
+
+# All services live on this internal network.
+# Only gateway (8000), policy-engine (8005), and dashboard (3000) are exposed to host.
+# The `context: .` on each build sets Docker context to project root,
+# so all Dockerfiles can access the shared/ folder.
+
+networks:
+  ztdm-net:
+    driver: bridge
+
+volumes:
+  postgres-auth-data:
+  postgres-user-data:
+  postgres-order-data:
+  postgres-payment-data:
+
+services:
+
+  # M2: API Gateway
+  gateway:
+    build:
+      context: .
+      dockerfile: gateway/Dockerfile
+    ports:
+      - "8000:8000"
+    environment:
+      SERVICE_NAME:        gateway
+      AUTH_SERVICE_URL:    http://auth-service:8001
+      USER_SERVICE_URL:    http://user-service:8002
+      ORDER_SERVICE_URL:   http://order-service:8003
+      PAYMENT_SERVICE_URL: http://payment-service:8004
+      POLICY_ENGINE_URL:   http://policy-engine:8005
+      JWT_SECRET:          ${JWT_SECRET}
+    depends_on:
+      - auth-service
+      - user-service
+      - order-service
+      - payment-service
+      - policy-engine
+    networks: [ztdm-net]
+    restart: unless-stopped
+
+  # M3: Auth Service
+  auth-service:
+    build:
+      context: .
+      dockerfile: auth-service/Dockerfile
+    environment:
+      SERVICE_NAME:       auth-service
+      JWT_SECRET:         ${JWT_SECRET}
+      JWT_ALGORITHM:      HS256
+      JWT_EXPIRE_MINUTES: 30
+      POLICY_ENGINE_URL:  http://policy-engine:8005
+      DATABASE_URL:       postgresql://ztdm:ztdm_pass@postgres-auth:5432/authdb
+    depends_on:
+      postgres-auth:
+        condition: service_healthy
+    networks: [ztdm-net]
+    restart: unless-stopped
+
+  postgres-auth:
+    image: postgres:15-alpine
+    environment:
+      POSTGRES_USER: ztdm
+      POSTGRES_PASSWORD: ztdm_pass
+      POSTGRES_DB: authdb
+    volumes: [postgres-auth-data:/var/lib/postgresql/data]
+    networks: [ztdm-net]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ztdm -d authdb"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  # M4: Policy Engine (also exposed for WebSocket from browser)
+  policy-engine:
+    build:
+      context: .
+      dockerfile: policy-engine/Dockerfile
+    ports:
+      - "8005:8005"
+    environment:
+      TRUST_DECAY_INTERVAL:  60
+      TRUST_BLOCK_THRESHOLD: 30
+      TRUST_INITIAL_SCORE:   100
+    networks: [ztdm-net]
+    restart: unless-stopped
+
+  # M5: Microservices
+  user-service:
+    build:
+      context: .
+      dockerfile: user-service/Dockerfile
+    environment:
+      SERVICE_NAME:      user-service
+      JWT_SECRET:        ${JWT_SECRET}
+      JWT_ALGORITHM:     HS256
+      POLICY_ENGINE_URL: http://policy-engine:8005
+      DATABASE_URL:      postgresql://ztdm:ztdm_pass@postgres-user:5432/userdb
+    depends_on:
+      postgres-user:
+        condition: service_healthy
+    networks: [ztdm-net]
+    restart: unless-stopped
+
+  postgres-user:
+    image: postgres:15-alpine
+    environment:
+      POSTGRES_USER: ztdm
+      POSTGRES_PASSWORD: ztdm_pass
+      POSTGRES_DB: userdb
+    volumes: [postgres-user-data:/var/lib/postgresql/data]
+    networks: [ztdm-net]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ztdm -d userdb"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  order-service:
+    build:
+      context: .
+      dockerfile: order-service/Dockerfile
+    environment:
+      SERVICE_NAME:      order-service
+      JWT_SECRET:        ${JWT_SECRET}
+      JWT_ALGORITHM:     HS256
+      POLICY_ENGINE_URL: http://policy-engine:8005
+      USER_SERVICE_URL:  http://user-service:8002
+      DATABASE_URL:      postgresql://ztdm:ztdm_pass@postgres-order:5432/orderdb
+    depends_on:
+      postgres-order:
+        condition: service_healthy
+    networks: [ztdm-net]
+    restart: unless-stopped
+
+  postgres-order:
+    image: postgres:15-alpine
+    environment:
+      POSTGRES_USER: ztdm
+      POSTGRES_PASSWORD: ztdm_pass
+      POSTGRES_DB: orderdb
+    volumes: [postgres-order-data:/var/lib/postgresql/data]
+    networks: [ztdm-net]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ztdm -d orderdb"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  payment-service:
+    build:
+      context: .
+      dockerfile: payment-service/Dockerfile
+    environment:
+      SERVICE_NAME:      payment-service
+      JWT_SECRET:        ${JWT_SECRET}
+      JWT_ALGORITHM:     HS256
+      POLICY_ENGINE_URL: http://policy-engine:8005
+      ORDER_SERVICE_URL: http://order-service:8003
+      DATABASE_URL:      postgresql://ztdm:ztdm_pass@postgres-payment:5432/paymentdb
+    depends_on:
+      postgres-payment:
+        condition: service_healthy
+    networks: [ztdm-net]
+    restart: unless-stopped
+
+  postgres-payment:
+    image: postgres:15-alpine
+    environment:
+      POSTGRES_USER: ztdm
+      POSTGRES_PASSWORD: ztdm_pass
+      POSTGRES_DB: paymentdb
+    volumes: [postgres-payment-data:/var/lib/postgresql/data]
+    networks: [ztdm-net]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ztdm -d paymentdb"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  # M6: React Dashboard
+  dashboard:
+    build:
+      context: ./dashboard
+    ports:
+      - "3000:3000"
+    environment:
+      VITE_GATEWAY_URL:      http://localhost:8000
+      VITE_POLICY_ENGINE_WS: ws://localhost:8005/ws
+    networks: [ztdm-net]
+    restart: unless-stopped
